@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
 """
-Instagram Reels -> YouTube auto-uploader, with a daily backfill.
+Instagram Reels -> YouTube auto-uploader, once a day.
 
-Two ways this runs (both call this same file):
-
-1. Normal sync (every 20 minutes, see .github/workflows/sync.yml):
-   - Looks at your most recent Reels.
-   - Uploads any that are new since the baseline (the first time this was
-     ever turned on) straight to YouTube, same caption + a footer.
-   - Does NOT touch your older backlog of Reels that existed before the
-     baseline - those are only handled by the daily backfill below.
-
-2. Daily backfill (once a day at 10:00 IST, see .github/workflows/backfill.yml):
-   - If nothing new got uploaded to YouTube today (yet), picks ONE Reel
-     from your old backlog (oldest first) that isn't on YouTube yet and
-     uploads it, so the channel doesn't go quiet on days you don't post.
-   - Never uploads something that's already on YouTube, and never posts
-     more than once a day this way.
+Runs once a day at 8:30 AM IST (see .github/workflows/daily-sync.yml):
+  1. Checks your most recent Reels for anything new since the last check.
+     If there's a new Reel, it's uploaded to YouTube with the same
+     caption + a footer, and that's it for the day.
+  2. If nothing new was posted to Instagram, falls back to your backlog
+     of older Reels (the ones that existed before this automation was
+     turned on) and uploads the oldest one that isn't on YouTube yet -
+     so the channel doesn't go quiet on days you don't post.
+  3. Never uploads the same Reel twice, and never posts more than once
+     a day either way.
 
 Some Reels - usually ones with trending/licensed audio from Instagram's
 music library - don't expose a downloadable video file at all (Meta
@@ -50,10 +45,10 @@ PRIVACY_STATUS = "public"
 
 STATE_FILE = "processed_ids.json"
 
-# How many recent items the normal (every-20-min) sync looks at.
+# How many recent items the daily check looks at.
 RECENT_FETCH_LIMIT = 25
 
-# IANA-ish fixed offset for "today" in the backfill: IST is UTC+5:30.
+# IANA-ish fixed offset for "today" in IST: UTC+5:30.
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 
 # ---------------------------------------------------------------------------
@@ -68,9 +63,6 @@ YT_CLIENT_SECRET = os.environ["YT_CLIENT_SECRET"]
 YT_REFRESH_TOKEN = os.environ["YT_REFRESH_TOKEN"]
 
 GRAPH_API_VERSION = "v21.0"
-
-# Set by the backfill workflow; anything else runs the normal sync.
-BACKFILL_MODE = os.environ.get("SYNC_MODE", "normal") == "backfill"
 
 
 def today_ist():
@@ -231,10 +223,12 @@ def upload_one_reel(item, state, youtube):
         time.sleep(1)
 
 
-def run_normal_sync(state):
+def run_new_reel_check(state):
+    """Looks for anything new since baseline and uploads the first one
+    found. Returns "first_run", "uploaded", or "none"."""
     media_items = get_recent_instagram_media()
     reels = [m for m in media_items if is_reel(m)]
-    # Oldest first, so if there's a backlog they land on YouTube in order.
+    # Oldest first, so if several are new they go up in order over time.
     reels.reverse()
 
     handled = set(state["uploaded_ids"]) | set(state["unavailable_ids"]) | set(state["backlog_ids"])
@@ -242,29 +236,34 @@ def run_normal_sync(state):
     if not state["first_run_done"]:
         # First run ever: record everything that currently exists as the
         # "backlog" - it's not uploaded automatically here, but it's
-        # exactly what the daily backfill draws from later.
+        # exactly what the daily fallback draws from on quiet days.
         state["backlog_ids"] = [item["id"] for item in reels]
         state["first_run_done"] = True
         save_state(state)
         print(f"First run: recorded {len(reels)} existing reel(s) as backlog. "
-              f"Nothing uploaded. New reels from now on sync automatically, "
-              f"and the daily backfill can draw from the backlog on quiet days.")
-        return
+              f"Nothing uploaded today. From tomorrow's daily check onward, "
+              f"a new reel gets uploaded if you posted one, otherwise one "
+              f"from the backlog goes up instead.")
+        return "first_run"
 
     new_reels = [m for m in reels if m["id"] not in handled]
 
     if not new_reels:
-        print("No new reels found.")
-        return
+        print("No new reels since the last check.")
+        return "none"
 
     youtube = get_youtube_client()
     for item in new_reels:
-        upload_one_reel(item, state, youtube)
+        if upload_one_reel(item, state, youtube):
+            return "uploaded"
+    # Every "new" reel turned out to be unavailable (no media_url) -
+    # treat that the same as "nothing postable today".
+    return "none"
 
 
-def run_backfill(state):
+def run_backlog_fallback(state):
     if state.get("last_upload_date") == today_ist():
-        print(f"Already uploaded something today ({today_ist()}). Nothing to backfill.")
+        print(f"Already uploaded something today ({today_ist()}). Nothing to fall back to.")
         return
 
     candidates = [
@@ -272,11 +271,11 @@ def run_backfill(state):
         if media_id not in state["uploaded_ids"] and media_id not in state["unavailable_ids"]
     ]
     # backlog_ids was recorded newest-first (same order the IG API returns);
-    # reverse so backfill works through the oldest backlog item first.
+    # reverse so the fallback works through the oldest backlog item first.
     candidates.reverse()
 
     if not candidates:
-        print("Backlog is empty (everything's either uploaded or unavailable). Nothing to backfill.")
+        print("Backlog is empty (everything's either uploaded or unavailable). Nothing to fall back to.")
         return
 
     youtube = get_youtube_client()
@@ -292,9 +291,9 @@ def run_backfill(state):
             continue
         item = resp.json()
 
-        print(f"Backfill candidate: {media_id}")
+        print(f"Backlog fallback candidate: {media_id}")
         if upload_one_reel(item, state, youtube):
-            print("Backfill done for today.")
+            print("Fallback upload done for today.")
             return
         # If it failed (e.g. unavailable), loop continues to the next candidate.
 
@@ -303,10 +302,9 @@ def run_backfill(state):
 
 def main():
     state = load_state()
-    if BACKFILL_MODE:
-        run_backfill(state)
-    else:
-        run_normal_sync(state)
+    result = run_new_reel_check(state)
+    if result == "none":
+        run_backlog_fallback(state)
 
 
 if __name__ == "__main__":
